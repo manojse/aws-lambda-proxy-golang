@@ -1,115 +1,160 @@
+// Command aws-lambda-proxy-golang is a small HTTP proxy for AWS Lambda behind
+// API Gateway. It forwards requests only to the hosts listed in ALLOWED_HOSTS.
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
-	"io/ioutil"
+	"encoding/base64"
+	"errors"
+	"io"
+	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda"
 )
 
-func Handler(lambdactx context.Context, req map[string]interface{}) (events.APIGatewayProxyResponse, error) {
-	// had issue with cors, added this for getting this fixed
-	headers := map[string]string{
-		"Access-Control-Allow-Origin": "*",
-	}
+const maxResponseBytes = 4 << 20 // Lambda allows about 6 MB, and base64 adds a third
 
-	var request events.APIGatewayProxyRequest
+// Headers that belong to one connection, or that API Gateway adds. Not forwarded.
+var skipRequestHeaders = map[string]bool{
+	"Accept-Encoding": true, "Connection": true, "Content-Length": true, "Host": true,
+	"Postman-Token": true, "Transfer-Encoding": true, "User-Agent": true, "X-Amzn-Trace-Id": true,
+	"X-Forwarded-For": true, "X-Forwarded-Port": true, "X-Forwarded-Proto": true,
+}
 
-	//marshal the request to json
-	requestBytes, _ := json.Marshal(req)
+var skipResponseHeaders = map[string]bool{
+	"Connection": true, "Content-Length": true, "Transfer-Encoding": true,
+	"Access-Control-Allow-Origin": true,
+}
 
-	_ = json.Unmarshal(requestBytes, &request)
-	fmt.Println("Request :", request)
-	fmt.Println("APIRequestID : ", request.RequestContext.RequestID)
-	queryString := url.Values{}
-	for k, v := range request.QueryStringParameters {
-		if k == "url" {
-			continue
+type proxy struct {
+	allowed map[string]bool
+	origin  string // Access-Control-Allow-Origin
+	client  *http.Client
+}
+
+func newProxy(allowedHosts, origin string, transport http.RoundTripper) *proxy {
+	p := &proxy{allowed: map[string]bool{}, origin: origin}
+	for _, h := range strings.Split(allowedHosts, ",") {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			p.allowed[h] = true
 		}
-		queryString.Add(k, v)
 	}
-	apiUrl := request.QueryStringParameters["url"]
-	if len(queryString) > 0 {
-		apiUrl = request.QueryStringParameters["url"] + "?" + queryString.Encode()
-		if strings.Contains(request.QueryStringParameters["url"], "?") {
-			apiUrl = request.QueryStringParameters["url"] + "&" + queryString.Encode()
+	p.client = &http.Client{
+		Transport: transport,
+		Timeout:   20 * time.Second,
+		// A redirect must not lead to a host that isn't allowed.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			return p.check(req.URL)
+		},
+	}
+	return p
+}
+
+func (p *proxy) check(u *url.URL) error {
+	if u.Scheme != "https" {
+		return errors.New("only https URLs are allowed")
+	}
+	if !p.allowed[strings.ToLower(u.Hostname())] {
+		return errors.New("this host is not allowed")
+	}
+	return nil
+}
+
+func (p *proxy) handle(ctx context.Context, in events.APIGatewayProxyRequest) (events.APIGatewayProxyResponse, error) {
+	target, err := url.Parse(in.QueryStringParameters["url"])
+	if err != nil || target.Host == "" {
+		return p.fail(http.StatusBadRequest, "add a valid url parameter"), nil
+	}
+	if err := p.check(target); err != nil {
+		return p.fail(http.StatusForbidden, err.Error()), nil
+	}
+
+	// Every query parameter except "url" goes to the target.
+	extra := url.Values{}
+	for k, v := range in.QueryStringParameters {
+		if k != "url" {
+			extra.Set(k, v)
 		}
 	}
-	returnString, httpStatus, resHeader, _ := call(request.HTTPMethod, apiUrl, []byte(request.Body), request.Headers)
-
-	for k, v := range resHeader {
-		headers[k] = strings.Join(v, ",")
+	if len(extra) > 0 {
+		if target.RawQuery != "" {
+			target.RawQuery += "&"
+		}
+		target.RawQuery += extra.Encode()
 	}
 
-	return events.APIGatewayProxyResponse{
-		IsBase64Encoded: false,
-		Body:            returnString,
-		Headers:         headers,
-		StatusCode:      httpStatus,
-	}, nil
+	body := in.Body
+	if in.IsBase64Encoded {
+		raw, err := base64.StdEncoding.DecodeString(in.Body)
+		if err != nil {
+			return p.fail(http.StatusBadRequest, "the body is not valid base64"), nil
+		}
+		body = string(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, in.HTTPMethod, target.String(), strings.NewReader(body))
+	if err != nil {
+		return p.fail(http.StatusBadRequest, "the request is not valid"), nil
+	}
+	for k, v := range in.Headers {
+		if !skipRequestHeaders[http.CanonicalHeaderKey(k)] {
+			req.Header.Set(k, v)
+		}
+	}
+
+	res, err := p.client.Do(req)
+	if err != nil {
+		// Log the host only: the full URL, headers and body can hold secrets.
+		log.Printf("%s %s failed", in.HTTPMethod, target.Hostname())
+		return p.fail(http.StatusBadGateway, "could not reach the target"), nil
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
+	if err != nil || len(data) > maxResponseBytes {
+		return p.fail(http.StatusBadGateway, "the response is too large or incomplete"), nil
+	}
+	log.Printf("%s %s %d", in.HTTPMethod, target.Hostname(), res.StatusCode)
+
+	out := events.APIGatewayProxyResponse{StatusCode: res.StatusCode, MultiValueHeaders: map[string][]string{}}
+	for k, v := range res.Header {
+		if !skipResponseHeaders[k] {
+			out.MultiValueHeaders[k] = v
+		}
+	}
+	p.cors(&out)
+	if utf8.Valid(data) {
+		out.Body = string(data)
+	} else {
+		out.Body, out.IsBase64Encoded = base64.StdEncoding.EncodeToString(data), true
+	}
+	return out, nil
+}
+
+func (p *proxy) fail(status int, message string) events.APIGatewayProxyResponse {
+	out := events.APIGatewayProxyResponse{StatusCode: status, Body: message, MultiValueHeaders: map[string][]string{"Content-Type": {"text/plain"}}}
+	p.cors(&out)
+	return out
+}
+
+func (p *proxy) cors(out *events.APIGatewayProxyResponse) {
+	if p.origin != "" {
+		out.MultiValueHeaders["Access-Control-Allow-Origin"] = []string{p.origin}
+	}
 }
 
 func main() {
-	lambda.Start(Handler)
-}
-
-func call(method, url string, byteData []byte, header map[string]string) (pgResponse string, httpStatus int, resHeader map[string][]string, err error) {
-	fmt.Println("URL", method, url)
-	client := &http.Client{}
-	req, err := http.NewRequest(method, url, bytes.NewBuffer(byteData))
-
-	if err != nil {
-		fmt.Println(err)
-		return
+	p := newProxy(os.Getenv("ALLOWED_HOSTS"), os.Getenv("ALLOWED_ORIGIN"), nil)
+	if len(p.allowed) == 0 {
+		log.Fatal("set ALLOWED_HOSTS, for example: api.example.com,api.example.org")
 	}
-
-	delete(header, "Accept-Encoding")
-	delete(header, "accept-encoding")
-	delete(header, "Postman-Token")
-	delete(header, "postman-token")
-	delete(header, "Host")
-	delete(header, "host")
-	delete(header, "X-Forwarded-Proto")
-	delete(header, "X-Forwarded-For")
-	delete(header, "X-Forwarded-Port")
-	delete(header, "X-Amzn-Trace-Id")
-	delete(header, "User-Agent")
-	delete(header, "x-forwarded-Pproto")
-	delete(header, "x-forwarded-for")
-	delete(header, "x-forwarded-port")
-	delete(header, "x-amzn-Trace-id")
-	delete(header, "user-agent")
-
-	if _, ok := header["authorization"]; ok {
-		header["Authorization"] = header["authorization"]
-		delete(header, "authorization")
-	}
-
-	for k, v := range header {
-		fmt.Println("header", k, " : ", v)
-		req.Header.Add(k, v)
-	}
-
-	res, err := client.Do(req)
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-	defer res.Body.Close()
-	httpStatus = res.StatusCode
-	body, err := ioutil.ReadAll(res.Body)
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-	fmt.Println(res.Header)
-	fmt.Println(string(body))
-	return string(body), httpStatus, res.Header, nil
+	lambda.Start(p.handle)
 }
